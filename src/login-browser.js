@@ -1,10 +1,22 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { CONTRACT_TYPES } from './constants.js';
 
 const LOGIN_URL = 'https://lxs.mr.mct.gov.cn/login';
+const DEFAULT_PREFERRED_PORT = 9229;
+const EXTRA_DISCOVERY_PORTS = [9222];
+
+export function resolveSharedBrowserDir(customDir = '', baseDir = process.cwd()) {
+  const raw = String(process.env.DSH_SHARED_BROWSER_DIR || customDir || '~/.dsh/shared-browser').trim();
+  if (raw === '~') return os.homedir();
+  if (raw.startsWith('~/') || raw.startsWith('~\\')) {
+    return path.join(os.homedir(), raw.slice(2));
+  }
+  return path.resolve(baseDir, raw);
+}
 
 /**
  * 动态查找当前系统已安装的 Edge / Chrome（不使用写死盘符，兼容任意 Windows/macOS/Linux 机器）
@@ -37,6 +49,17 @@ export function findBrowserExecutable(customPath = '') {
   return null;
 }
 
+function checkPortAvailable(port) {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', () => resolve(false));
+    server.listen(port, '127.0.0.1', () => {
+      server.close(() => resolve(true));
+    });
+  });
+}
+
 function getFreePort() {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -48,6 +71,14 @@ function getFreePort() {
       server.close((err) => (err ? reject(err) : resolve(port)));
     });
   });
+}
+
+async function pickDebugPort(preferredPort = DEFAULT_PREFERRED_PORT) {
+  const pref = Number(preferredPort) || DEFAULT_PREFERRED_PORT;
+  if (pref > 1024 && (await checkPortAvailable(pref))) {
+    return pref;
+  }
+  return getFreePort();
 }
 
 function sleep(ms) {
@@ -119,10 +150,35 @@ export function buildCookieHeaderForHost(cookies, targetHost = 'econtract.mr.mct
 }
 
 /**
+ * 仅保留 mr.mct.gov.cn 相关域名 Cookie（同时涵盖 lxs 主站和 econtract 电子合同子站）
+ */
+export function filterMctCdpCookies(cookies) {
+  const list = [];
+  for (const c of cookies || []) {
+    if (!c || !c.name || !c.domain) continue;
+    if (!cookieMatchesHost(c.domain, 'econtract.mr.mct.gov.cn') && !cookieMatchesHost(c.domain, 'lxs.mr.mct.gov.cn')) {
+      continue;
+    }
+    const item = {
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path || '/',
+      secure: Boolean(c.secure),
+      httpOnly: Boolean(c.httpOnly),
+    };
+    if (c.sameSite) item.sameSite = c.sameSite;
+    if (typeof c.expires === 'number' && c.expires > 0) item.expires = c.expires;
+    list.push(item);
+  }
+  return list;
+}
+
+/**
  * 将 Cookie 头字符串解析为 CDP Storage.setCookies 参数数组
+ * 注意：不传 domain 而仅传 url，确保 Chromium 写入 host-only Cookie，避免产生 .host 重复冲突！
  */
 export function parseCookieHeader(cookieHeader, targetOrigin = 'https://econtract.mr.mct.gov.cn') {
-  const host = new URL(targetOrigin).hostname;
   const list = [];
   for (const part of String(cookieHeader || '').split(';')) {
     const trimmed = part.trim();
@@ -136,13 +192,45 @@ export function parseCookieHeader(cookieHeader, targetOrigin = 'https://econtrac
       name,
       value,
       url: targetOrigin,
-      domain: host,
       path: '/',
-      secure: targetOrigin.startsWith('https://'),
+      secure: name === 'econtract' ? false : targetOrigin.startsWith('https://'),
       httpOnly: name === 'econtract',
     });
   }
   return list;
+}
+
+/**
+ * 将持久化保存的 cdpCookies（或兜底 cookieHeader）转换为正确的 CDP Storage.setCookies 参数：
+ * - 带前导点（.mr.mct.gov.cn）的域 Cookie 传 domain
+ * - host-only Cookie（如 econtract.mr.mct.gov.cn）省略 domain 仅传 url，防止重复同名 Cookie 冲突
+ */
+export function toCdpCookieParams(cdpCookies, cookieHeader, targetOrigin = 'https://econtract.mr.mct.gov.cn') {
+  if (Array.isArray(cdpCookies) && cdpCookies.length > 0) {
+    return cdpCookies
+      .filter((c) => c && c.name && c.domain)
+      .map((c) => {
+        const isDomainCookie = String(c.domain).startsWith('.');
+        const cleanHost = String(c.domain).replace(/^\./, '');
+        const p = c.path || '/';
+        const param = {
+          name: c.name,
+          value: String(c.value ?? ''),
+          path: p,
+          secure: Boolean(c.secure),
+          httpOnly: Boolean(c.httpOnly),
+        };
+        if (isDomainCookie) {
+          param.domain = c.domain;
+        } else {
+          param.url = `https://${cleanHost}${p.startsWith('/') ? p : `/${p}`}`;
+        }
+        if (c.sameSite) param.sameSite = c.sameSite;
+        if (typeof c.expires === 'number' && c.expires > 0) param.expires = c.expires;
+        return param;
+      });
+  }
+  return parseCookieHeader(cookieHeader, targetOrigin);
 }
 
 async function fetchJson(url, timeoutMs = 2000) {
@@ -159,39 +247,70 @@ async function fetchJson(url, timeoutMs = 2000) {
   }
 }
 
-function readPreviewPort(cdpStateFile) {
-  if (!cdpStateFile || !fs.existsSync(cdpStateFile)) return 0;
+function readCdpState(cdpStateFile) {
+  if (!cdpStateFile || !fs.existsSync(cdpStateFile)) return null;
   try {
-    const data = JSON.parse(fs.readFileSync(cdpStateFile, 'utf8'));
-    return Number(data.port) || 0;
+    return JSON.parse(fs.readFileSync(cdpStateFile, 'utf8'));
   } catch {
-    return 0;
+    return null;
   }
 }
 
-function writePreviewPort(cdpStateFile, port) {
+function writeCdpState(cdpStateFile, { port, profileDir }) {
   if (!cdpStateFile) return;
   try {
     fs.mkdirSync(path.dirname(cdpStateFile), { recursive: true });
     fs.writeFileSync(
       cdpStateFile,
-      JSON.stringify({ port, updatedAt: new Date().toISOString() }, null, 2),
+      JSON.stringify(
+        {
+          port,
+          profileDir,
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ),
       'utf8',
     );
   } catch {}
 }
 
 /**
- * 弹出可视化 Edge/Chrome 登录窗口，等待用户完成登录，
- * 登录后自动跳转电子合同模块、抓取 Cookie 写入 session.json 并自动关闭窗口。
+ * 探测当前是否已有存活的 DSH 共享浏览器（按 cdp.json -> preferredPort 顺序）
  */
-export async function launchInteractiveLogin({
-  client,
+async function connectRunningSharedBrowser({ cdpStateFile, preferredPort = DEFAULT_PREFERRED_PORT }) {
+  const state = readCdpState(cdpStateFile);
+  const ports = [];
+  if (state?.port && Number(state.port) > 0) ports.push(Number(state.port));
+  if (preferredPort > 0 && !ports.includes(preferredPort)) ports.push(preferredPort);
+
+  for (const port of ports) {
+    const ver = await fetchJson(`http://127.0.0.1:${port}/json/version`, 1000);
+    if (ver?.webSocketDebuggerUrl) {
+      return { port, browserWsUrl: ver.webSocketDebuggerUrl };
+    }
+  }
+  return null;
+}
+
+/**
+ * 启动或复用全局唯一的 DSH 共享浏览器（~/.dsh/shared-browser）：
+ * - 登录、预览、以及其他所有 DSH 插件/Skill 共用同一个 Edge/Chrome Profile 与同一份 Cookie 罐
+ * - 不使用 --app 模式，支持多标签页无缝复用；登录完成后常驻不杀死进程
+ */
+export async function ensureSharedBrowser({
   profileDir,
+  cdpStateFile,
+  preferredPort = DEFAULT_PREFERRED_PORT,
   browserPath = '',
-  timeoutSec = 180,
-  onStatus = () => {},
+  initialUrl = 'about:blank',
 }) {
+  const existing = await connectRunningSharedBrowser({ cdpStateFile, preferredPort });
+  if (existing) {
+    return { ...existing, reused: true };
+  }
+
   const exe = findBrowserExecutable(browserPath);
   if (!exe) {
     throw new Error(
@@ -200,186 +319,17 @@ export async function launchInteractiveLogin({
   }
 
   fs.mkdirSync(profileDir, { recursive: true });
-  const port = await getFreePort();
-
-  const args = [
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profileDir}`,
-    '--window-size=1200,820',
-    '--no-first-run',
-    '--no-default-browser-check',
-    `--app=${LOGIN_URL}`,
-  ];
-
-  const proc = spawn(exe, args, {
-    detached: false,
-    stdio: 'ignore',
-    windowsHide: false,
-  });
-
-  let exited = false;
-  proc.on('exit', () => {
-    exited = true;
-  });
-
-  const closeBrowser = async (browserWsUrl) => {
-    if (browserWsUrl) {
-      await cdpCall(browserWsUrl, 'Browser.close', {}, 2000).catch(() => {});
-      await sleep(300);
-    }
-    if (!exited) {
-      try {
-        proc.kill();
-      } catch {}
-    }
-  };
-
-  onStatus('已弹出登录窗口，请扫码或输入账号密码登录...');
-
-  let browserWsUrl = '';
-  const bootDeadline = Date.now() + 15000;
-  while (Date.now() < bootDeadline && !exited) {
-    const ver = await fetchJson(`http://127.0.0.1:${port}/json/version`, 1500);
-    if (ver?.webSocketDebuggerUrl) {
-      browserWsUrl = ver.webSocketDebuggerUrl;
-      break;
-    }
-    await sleep(300);
-  }
-
-  if (!browserWsUrl) {
-    await closeBrowser('');
-    throw new Error('浏览器登录窗口启动超时（未能连接本地调试端口）。');
-  }
-
-  const deadline = Date.now() + Math.max(30, Number(timeoutSec) || 180) * 1000;
-  let lastClickDashboardAt = 0;
-
-  try {
-    while (Date.now() < deadline) {
-      if (exited) {
-        throw new Error('登录窗口已被手动关闭，未获取到电子合同 Cookie。');
-      }
-
-      const targets = (await fetchJson(`http://127.0.0.1:${port}/json/list`, 1500)) || [];
-      const pageTargets = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-
-      const dashboardTarget = pageTargets.find((t) => {
-        const u = String(t.url || '');
-        return (
-          /^https:\/\/lxs\.mr\.mct\.gov\.cn\/?($|\?|#)/.test(u) &&
-          !u.includes('/login') &&
-          !u.includes('/register')
-        );
-      });
-
-      if (dashboardTarget && Date.now() - lastClickDashboardAt > 4000) {
-        lastClickDashboardAt = Date.now();
-        onStatus('检测到主站已登录，正在自动进入电子合同模块...');
-        await cdpCall(
-          dashboardTarget.webSocketDebuggerUrl,
-          'Runtime.evaluate',
-          {
-            expression: `(function(){
-              var el = document.querySelector('.isEcontractStop');
-              if (!el) {
-                var links = Array.from(document.querySelectorAll('a'));
-                el = links.find(function(a){ return (a.textContent || '').indexOf('电子合同') > -1; });
-              }
-              if (el) { el.click(); return 'clicked'; }
-              return 'not_found';
-            })()`,
-            returnByValue: true,
-          },
-          3000,
-        ).catch(() => {});
-      }
-
-      const cookieRes = await cdpCall(browserWsUrl, 'Storage.getCookies', {}, 3000).catch(
-        () => null,
-      );
-      const cookies = cookieRes?.cookies || [];
-      const hasEcontractCookie = cookies.some(
-        (c) => c.name === 'econtract' && cookieMatchesHost(c.domain, 'econtract.mr.mct.gov.cn'),
-      );
-
-      if (hasEcontractCookie) {
-        const cookieHeader = buildCookieHeaderForHost(cookies, 'econtract.mr.mct.gov.cn');
-        client.saveCookie(cookieHeader);
-        try {
-          const detail = await client.getContractDetail(CONTRACT_TYPES.domestic);
-          await closeBrowser(browserWsUrl);
-          return {
-            ok: true,
-            companyName: detail?.companyName || '',
-            handlerName: detail?.companyHandlerName || '',
-            sessionFile: client.sessionFile,
-          };
-        } catch {
-          // 忽略过期残留 Cookie，等待新登录覆盖
-        }
-      }
-
-      await sleep(1200);
-    }
-
-    await closeBrowser(browserWsUrl);
-    throw new Error(`等待登录超时（${timeoutSec}秒），请重试。`);
-  } catch (err) {
-    await closeBrowser(browserWsUrl);
-    throw err;
-  }
-}
-
-/**
- * 使用当前有效 Cookie 直接免登打开电子合同预览/发签页：
- * - 若插件专属预览窗口已在运行，直接注入刷新 Cookie 并新建标签页打开；
- * - 否则拉起独立预览窗口、先注入 Cookie 再直达 previewUrl，彻底告别二次登录。
- */
-export async function openPreviewWithCookie({
-  url,
-  cookieHeader,
-  profileDir,
-  cdpStateFile,
-  browserPath = '',
-}) {
-  const exe = findBrowserExecutable(browserPath);
-  if (!exe) {
-    return { opened: false, reason: '未找到本地 Edge/Chrome 浏览器' };
-  }
-
-  const targetOrigin = new URL(url).origin;
-  const cdpCookies = parseCookieHeader(cookieHeader, targetOrigin);
-
-  // 1) 优先复用已经打开的插件预览窗口（同一 Profile）
-  const existingPort = readPreviewPort(cdpStateFile);
-  if (existingPort > 0) {
-    const ver = await fetchJson(`http://127.0.0.1:${existingPort}/json/version`, 1000);
-    if (ver?.webSocketDebuggerUrl) {
-      if (cdpCookies.length > 0) {
-        await cdpCall(ver.webSocketDebuggerUrl, 'Storage.setCookies', { cookies: cdpCookies }, 3000).catch(
-          () => {},
-        );
-      }
-      await cdpCall(ver.webSocketDebuggerUrl, 'Target.createTarget', { url }, 3000);
-      return { opened: true, reused: true };
-    }
-  }
-
-  // 2) 启动新的独立预览窗口（使用独立于日常浏览器的 profileDir，不打断用户日常浏览）
-  const previewProfile = path.join(profileDir, 'preview');
-  fs.mkdirSync(previewProfile, { recursive: true });
-  const port = await getFreePort();
+  const port = await pickDebugPort(preferredPort);
 
   const proc = spawn(
     exe,
     [
       `--remote-debugging-port=${port}`,
-      `--user-data-dir=${previewProfile}`,
+      `--user-data-dir=${profileDir}`,
       '--window-size=1280,900',
       '--no-first-run',
       '--no-default-browser-check',
-      'about:blank',
+      initialUrl,
     ],
     {
       detached: true,
@@ -390,7 +340,7 @@ export async function openPreviewWithCookie({
   proc.unref();
 
   let browserWsUrl = '';
-  const bootDeadline = Date.now() + 12000;
+  const bootDeadline = Date.now() + 15000;
   while (Date.now() < bootDeadline) {
     const ver = await fetchJson(`http://127.0.0.1:${port}/json/version`, 1200);
     if (ver?.webSocketDebuggerUrl) {
@@ -401,22 +351,285 @@ export async function openPreviewWithCookie({
   }
 
   if (!browserWsUrl) {
-    return { opened: false, reason: '预览浏览器启动超时' };
+    throw new Error('DSH 共享浏览器启动超时（未能连接本地调试端口）。');
   }
 
-  writePreviewPort(cdpStateFile, port);
+  writeCdpState(cdpStateFile, { port, profileDir });
+  return { port, browserWsUrl, reused: false };
+}
 
-  if (cdpCookies.length > 0) {
-    await cdpCall(browserWsUrl, 'Storage.setCookies', { cookies: cdpCookies }, 3000);
+async function tryValidateAndSaveCookies(client, cookies) {
+  const hasEcontract = (cookies || []).some(
+    (c) => c.name === 'econtract' && cookieMatchesHost(c.domain, 'econtract.mr.mct.gov.cn'),
+  );
+  if (!hasEcontract) return null;
+
+  const cookieHeader = buildCookieHeaderForHost(cookies, 'econtract.mr.mct.gov.cn');
+  const mctCookies = filterMctCdpCookies(cookies);
+  const prevCookie = client.loadCookie();
+  const prevCdp = client.loadCdpCookies();
+
+  client.saveCookie(cookieHeader, { cdpCookies: mctCookies });
+  try {
+    const detail = await client.getContractDetail(CONTRACT_TYPES.domestic);
+    return {
+      ok: true,
+      companyName: detail?.companyName || '',
+      handlerName: detail?.companyHandlerName || '',
+      sessionFile: client.sessionFile,
+    };
+  } catch {
+    // 校验失败时恢复原会话文件，不覆盖已有数据
+    if (prevCookie) client.saveCookie(prevCookie, { cdpCookies: prevCdp });
+    return null;
   }
+}
 
+async function clickEcontractEntryOnDashboard(port) {
   const targets = (await fetchJson(`http://127.0.0.1:${port}/json/list`, 1500)) || [];
-  const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-  if (pageTarget) {
-    await cdpCall(pageTarget.webSocketDebuggerUrl, 'Page.navigate', { url }, 5000);
-  } else {
-    await cdpCall(browserWsUrl, 'Target.createTarget', { url }, 5000);
+  const pageTargets = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+  const dashboardTarget = pageTargets.find((t) => {
+    const u = String(t.url || '');
+    return (
+      /^https:\/\/lxs\.mr\.mct\.gov\.cn\/?($|\?|#)/.test(u) &&
+      !u.includes('/login') &&
+      !u.includes('/register')
+    );
+  });
+  if (!dashboardTarget) return false;
+
+  await cdpCall(
+    dashboardTarget.webSocketDebuggerUrl,
+    'Runtime.evaluate',
+    {
+      expression: `(function(){
+        var el = document.querySelector('.isEcontractStop');
+        if (!el) {
+          var links = Array.from(document.querySelectorAll('a'));
+          el = links.find(function(a){ return (a.textContent || '').indexOf('电子合同') > -1; });
+        }
+        if (el) { el.click(); return 'clicked'; }
+        return 'not_found';
+      })()`,
+      returnByValue: true,
+    },
+    3000,
+  ).catch(() => {});
+  return true;
+}
+
+/**
+ * 静默从正在运行的 DSH 共享浏览器（以及可选的 9222 系统调试 Edge）同步最新有效 Cookie：
+ * - 若用户在共享浏览器窗口里已经登录过，0 秒免弹窗静默同步，绝不重复要求登录！
+ * - 若主站 lxs.mr.mct.gov.cn 已登录但电子合同子站未激活，自动点击「电子合同」静默续期。
+ */
+export async function syncCookieFromRunningBrowser({
+  client,
+  cdpStateFile,
+  preferredPort = DEFAULT_PREFERRED_PORT,
+  extraPorts = EXTRA_DISCOVERY_PORTS,
+}) {
+  const state = readCdpState(cdpStateFile);
+  const candidatePorts = [];
+  if (state?.port && Number(state.port) > 0) candidatePorts.push(Number(state.port));
+  if (preferredPort > 0 && !candidatePorts.includes(preferredPort)) candidatePorts.push(preferredPort);
+  for (const p of extraPorts || []) {
+    if (p > 0 && !candidatePorts.includes(p)) candidatePorts.push(p);
   }
 
-  return { opened: true, reused: false };
+  for (const port of candidatePorts) {
+    const ver = await fetchJson(`http://127.0.0.1:${port}/json/version`, 800);
+    if (!ver?.webSocketDebuggerUrl) continue;
+
+    const cookieRes = await cdpCall(ver.webSocketDebuggerUrl, 'Storage.getCookies', {}, 2500).catch(
+      () => null,
+    );
+    const verified = await tryValidateAndSaveCookies(client, cookieRes?.cookies || []);
+    if (verified) {
+      return { synced: true, port, ...verified };
+    }
+
+    // 如果共享浏览器主站还在线，尝试静默点一次「电子合同」换取新 econtract Cookie
+    const clicked = await clickEcontractEntryOnDashboard(port);
+    if (clicked) {
+      await sleep(2200);
+      const retryRes = await cdpCall(ver.webSocketDebuggerUrl, 'Storage.getCookies', {}, 2500).catch(
+        () => null,
+      );
+      const verifiedAfterSso = await tryValidateAndSaveCookies(client, retryRes?.cookies || []);
+      if (verifiedAfterSso) {
+        return { synced: true, port, viaSso: true, ...verifiedAfterSso };
+      }
+    }
+  }
+
+  return { synced: false };
+}
+
+async function openOrFocusUrlInSharedBrowser(port, browserWsUrl, url) {
+  const targets = (await fetchJson(`http://127.0.0.1:${port}/json/list`, 1500)) || [];
+  const pageTargets = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+
+  // 若已有空白页，直接复用，不制造多余空标签
+  const blankTab = pageTargets.find((t) => !t.url || t.url === 'about:blank' || t.url.startsWith('edge://newtab') || t.url.startsWith('chrome://newtab'));
+  if (blankTab) {
+    await cdpCall(blankTab.webSocketDebuggerUrl, 'Page.navigate', { url }, 5000);
+    await cdpCall(blankTab.webSocketDebuggerUrl, 'Page.bringToFront', {}, 2000).catch(() => {});
+    return blankTab.id;
+  }
+
+  const created = await cdpCall(browserWsUrl, 'Target.createTarget', { url }, 5000);
+  const newId = created?.targetId;
+  if (newId) {
+    const freshTargets = (await fetchJson(`http://127.0.0.1:${port}/json/list`, 1500)) || [];
+    const tab = freshTargets.find((t) => t.id === newId && t.webSocketDebuggerUrl);
+    if (tab) {
+      await cdpCall(tab.webSocketDebuggerUrl, 'Page.bringToFront', {}, 2000).catch(() => {});
+    }
+  }
+  return newId || '';
+}
+
+/**
+ * 在 DSH 共享浏览器中完成登录：
+ * 1. 先静默检查运行中的共享浏览器是否已有有效 Cookie（有则直接返回，0 弹窗）；
+ * 2. 拉起/复用唯一的 DSH 共享浏览器（~/.dsh/shared-browser），先检持久化 Cookie 是否仍有效；
+ * 3. 若需登录，在共享浏览器中打开登录标签页并置顶，登录后自动进入电子合同抓取全量 Cookie；
+ * 4. 登录成功后保持该共享浏览器常驻，后续预览与 DSH 其他插件直接共用同一份 Cookie！
+ */
+export async function launchInteractiveLogin({
+  client,
+  profileDir,
+  cdpStateFile,
+  preferredPort = DEFAULT_PREFERRED_PORT,
+  browserPath = '',
+  timeoutSec = 180,
+  onStatus = () => {},
+}) {
+  // 1) 先尝试从已运行的 DSH 共享浏览器 / 9222 静默同步
+  const synced = await syncCookieFromRunningBrowser({ client, cdpStateFile, preferredPort });
+  if (synced.synced) {
+    return {
+      ok: true,
+      reusedSession: true,
+      companyName: synced.companyName,
+      handlerName: synced.handlerName,
+      sessionFile: synced.sessionFile,
+    };
+  }
+
+  // 2) 拉起或复用唯一共享浏览器
+  const { port, browserWsUrl, reused } = await ensureSharedBrowser({
+    profileDir,
+    cdpStateFile,
+    preferredPort,
+    browserPath,
+    initialUrl: 'about:blank',
+  });
+
+  // 刚拉起共享浏览器时，检查持久化 Profile 里是否本身就存着未过期的 Cookie
+  if (!reused) {
+    const persisted = await cdpCall(browserWsUrl, 'Storage.getCookies', {}, 3000).catch(() => null);
+    const verified = await tryValidateAndSaveCookies(client, persisted?.cookies || []);
+    if (verified) {
+      return {
+        ok: true,
+        reusedSession: true,
+        companyName: verified.companyName,
+        handlerName: verified.handlerName,
+        sessionFile: verified.sessionFile,
+      };
+    }
+  }
+
+  // 3) 确实需要用户登录：在同一个共享浏览器窗口打开登录页并置顶
+  await openOrFocusUrlInSharedBrowser(port, browserWsUrl, LOGIN_URL);
+  onStatus('已在 DSH 共享浏览器打开登录页，请扫码或输入账号密码登录...');
+
+  const deadline = Date.now() + Math.max(30, Number(timeoutSec) || 180) * 1000;
+  let lastClickDashboardAt = 0;
+
+  while (Date.now() < deadline) {
+    const ver = await fetchJson(`http://127.0.0.1:${port}/json/version`, 1200);
+    if (!ver?.webSocketDebuggerUrl) {
+      throw new Error('DSH 共享浏览器窗口已被手动关闭，未获取到电子合同 Cookie。');
+    }
+
+    if (Date.now() - lastClickDashboardAt > 4000) {
+      const clicked = await clickEcontractEntryOnDashboard(port);
+      if (clicked) {
+        lastClickDashboardAt = Date.now();
+        onStatus('检测到主站已登录，正在自动进入电子合同模块...');
+      }
+    }
+
+    const cookieRes = await cdpCall(ver.webSocketDebuggerUrl, 'Storage.getCookies', {}, 3000).catch(
+      () => null,
+    );
+    const verified = await tryValidateAndSaveCookies(client, cookieRes?.cookies || []);
+    if (verified) {
+      return {
+        ok: true,
+        reusedSession: false,
+        companyName: verified.companyName,
+        handlerName: verified.handlerName,
+        sessionFile: verified.sessionFile,
+      };
+    }
+
+    await sleep(1200);
+  }
+
+  throw new Error(`等待登录超时（${timeoutSec}秒），请重试。`);
+}
+
+/**
+ * 在同一个 DSH 共享浏览器中直接免登打开电子合同预览/发签页：
+ * - 与登录完全共用同一个 Profile 与常驻浏览器进程；
+ * - 若浏览器内 Cookie 缺失或与 session.json 不一致，以精确的 host-only/domain 属性注入同步；
+ * - 自动在新标签页打开并置顶，彻底告别二次登录。
+ */
+export async function openPreviewWithCookie({
+  url,
+  cookieHeader,
+  cdpCookies = [],
+  profileDir,
+  cdpStateFile,
+  preferredPort = DEFAULT_PREFERRED_PORT,
+  browserPath = '',
+}) {
+  let shared;
+  try {
+    shared = await ensureSharedBrowser({
+      profileDir,
+      cdpStateFile,
+      preferredPort,
+      browserPath,
+      initialUrl: 'about:blank',
+    });
+  } catch (err) {
+    return { opened: false, reason: err?.message || '未找到本地 Edge/Chrome 浏览器' };
+  }
+
+  const { port, browserWsUrl, reused } = shared;
+  const targetOrigin = new URL(url).origin;
+
+  // 比对当前共享浏览器里的 econtract Cookie；不一致或缺失时才精确注入，避免重复覆写
+  const currentRes = await cdpCall(browserWsUrl, 'Storage.getCookies', {}, 2500).catch(() => null);
+  const currentCookies = currentRes?.cookies || [];
+  const currentEcontract = currentCookies.find(
+    (c) => c.name === 'econtract' && cookieMatchesHost(c.domain, 'econtract.mr.mct.gov.cn'),
+  );
+  const desiredMatch = /(?:^|;\s*)econtract=([^;]+)/.exec(String(cookieHeader || ''));
+  const desiredVal = desiredMatch ? desiredMatch[1].trim() : '';
+
+  if (desiredVal && (!currentEcontract || currentEcontract.value !== desiredVal)) {
+    const params = toCdpCookieParams(cdpCookies, cookieHeader, targetOrigin);
+    if (params.length > 0) {
+      await cdpCall(browserWsUrl, 'Storage.setCookies', { cookies: params }, 3000).catch(() => {});
+    }
+  }
+
+  await openOrFocusUrlInSharedBrowser(port, browserWsUrl, url);
+  return { opened: true, reused, port };
 }

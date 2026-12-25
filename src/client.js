@@ -19,6 +19,34 @@ export class PlatformApiError extends Error {
   }
 }
 
+export function mergeCookieHeaderWithSetCookies(existingHeader, setCookieHeaders = []) {
+  const map = new Map();
+  for (const part of String(existingHeader || '').split(';')) {
+    const t = part.trim();
+    const eq = t.indexOf('=');
+    if (eq > 0) {
+      map.set(t.slice(0, eq).trim(), t.slice(eq + 1).trim());
+    }
+  }
+  let changed = false;
+  for (const sc of setCookieHeaders || []) {
+    const firstPart = String(sc || '').split(';')[0].trim();
+    const eq = firstPart.indexOf('=');
+    if (eq <= 0) continue;
+    const name = firstPart.slice(0, eq).trim();
+    const val = firstPart.slice(eq + 1).trim();
+    if (!name || !val) continue;
+    if (map.get(name) !== val) {
+      map.set(name, val);
+      changed = true;
+    }
+  }
+  if (!changed) return null;
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
 export class EContractClient {
   constructor({ baseUrl, sessionFile, fetchImpl = globalThis.fetch }) {
     this.baseUrl = String(baseUrl || 'https://econtract.mr.mct.gov.cn').replace(/\/+$/, '');
@@ -26,43 +54,76 @@ export class EContractClient {
     this.fetchImpl = fetchImpl;
   }
 
+  readSessionData() {
+    if (!this.sessionFile || !fs.existsSync(this.sessionFile)) {
+      return {};
+    }
+    try {
+      return JSON.parse(fs.readFileSync(this.sessionFile, 'utf8')) || {};
+    } catch {
+      return {};
+    }
+  }
+
   loadCookie() {
     if (process.env.ECONTRACT_COOKIE) {
       return process.env.ECONTRACT_COOKIE.trim();
     }
-    if (!this.sessionFile || !fs.existsSync(this.sessionFile)) {
-      return '';
-    }
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.sessionFile, 'utf8'));
-      return String(raw.cookie || '').trim();
-    } catch {
-      return '';
-    }
+    return String(this.readSessionData().cookie || '').trim();
   }
 
-  saveCookie(cookie) {
+  loadCdpCookies() {
+    const raw = this.readSessionData();
+    return Array.isArray(raw.cdpCookies) ? raw.cdpCookies : [];
+  }
+
+  saveCookie(cookie, { cdpCookies } = {}) {
     if (!this.sessionFile) return;
+    const prev = this.readSessionData();
+    const next = {
+      cookie: String(cookie || '').trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    const finalCdp = Array.isArray(cdpCookies)
+      ? cdpCookies
+      : Array.isArray(prev.cdpCookies)
+        ? prev.cdpCookies
+        : undefined;
+    if (finalCdp && finalCdp.length > 0) {
+      next.cdpCookies = finalCdp;
+    }
     fs.mkdirSync(path.dirname(this.sessionFile), { recursive: true });
-    fs.writeFileSync(
-      this.sessionFile,
-      JSON.stringify(
-        {
-          cookie: String(cookie || '').trim(),
-          updatedAt: new Date().toISOString(),
-        },
-        null,
-        2,
-      ),
-      'utf8',
-    );
+    fs.writeFileSync(this.sessionFile, JSON.stringify(next, null, 2), 'utf8');
+  }
+
+  persistResponseCookies(res, currentCookie) {
+    if (!res?.headers || typeof res.headers.getSetCookie !== 'function') return;
+    const setCookies = res.headers.getSetCookie();
+    if (!Array.isArray(setCookies) || setCookies.length === 0) return;
+    const merged = mergeCookieHeaderWithSetCookies(currentCookie, setCookies);
+    if (!merged) return;
+
+    const prevCdp = this.loadCdpCookies();
+    const updatedMap = new Map();
+    for (const part of merged.split(';')) {
+      const t = part.trim();
+      const eq = t.indexOf('=');
+      if (eq > 0) updatedMap.set(t.slice(0, eq).trim(), t.slice(eq + 1).trim());
+    }
+    const nextCdp = prevCdp.map((c) => {
+      if (c && updatedMap.has(c.name) && /econtract\.mr\.mct\.gov\.cn$/i.test(String(c.domain || ''))) {
+        return { ...c, value: updatedMap.get(c.name) };
+      }
+      return c;
+    });
+    this.saveCookie(merged, { cdpCookies: nextCdp });
   }
 
   async request(endpoint, { method = 'GET', formBody = null, referer = '' } = {}) {
     const cookie = this.loadCookie();
     if (!cookie) {
       throw new SessionExpiredError(
-        `未找到登录 Cookie。请在浏览器登录 econtract.mr.mct.gov.cn 后运行 login 脚本写入 ${this.sessionFile}，或设置环境变量 ECONTRACT_COOKIE。`,
+        `未找到登录 Cookie。请在 DSH 共享浏览器登录 econtract.mr.mct.gov.cn 后写入 ${this.sessionFile}，或设置环境变量 ECONTRACT_COOKIE。`,
       );
     }
 
@@ -98,6 +159,9 @@ export class EContractClient {
     if (!res.ok) {
       throw new PlatformApiError(`平台 HTTP 请求失败 (status=${res.status})`, res.status);
     }
+
+    // 若平台在响应头中续期/轮换了 Cookie，自动合并持久化
+    this.persistResponseCookies(res, cookie);
 
     const text = await res.text();
     let json;

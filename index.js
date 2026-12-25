@@ -53,12 +53,12 @@ export function apply(ctx, config = {}) {
         itineraryFile: {
           type: 'string',
           description:
-            'Word(.docx)或文本行程文件的本地路径；用户上传/提供行程文件时直接传此路径，插件 0 Token 原样读取全文，无需模型复述或二次提取',
+            'Word(.docx)/HTML/文本行程文件的本地路径；用户提供行程文件时直接传此路径，插件 0 Token 原样转为带文字样式与表格结构（加粗/字色/字号/对齐/合并单元格/底色）的干净 HTML',
         },
         itinerary: {
           type: 'string',
           description:
-            '行程原文（用户直接粘贴 Word/文字行程时原封不动复制进来，严禁二次提炼、删减或改写；若传了 itineraryFile 则无需传此项；均不传则自动匹配平台产品库）',
+            '行程原文或带样式 HTML（用户直接粘贴行程时原封不动复制进来，保留表格与样式，严禁二次提炼、删减或改写；若传了 itineraryFile 则无需传此项）',
         },
         contractType: {
           type: 'string',
@@ -134,7 +134,7 @@ export function apply(ctx, config = {}) {
     defineTool({
       name: 'travel_contract_login',
       description:
-        '弹出本地 Edge/Chrome 登录窗口让用户登录全国旅行社管理系统，登录完成后自动捕获电子合同 Cookie 并关闭窗口。',
+        '在全局 DSH 共享浏览器（~/.dsh/shared-browser）中复用或完成全国旅行社管理系统登录，自动捕获全站 Cookie 并与预览页及其他 DSH 插件共享同一份登录态。',
       parameters: {
         timeoutSec: {
           type: 'number',

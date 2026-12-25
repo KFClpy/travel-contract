@@ -4,9 +4,20 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { extractTextFromDocumentXml, readItineraryFile } from '../src/docx.js';
+import { mergeCookieHeaderWithSetCookies } from '../src/client.js';
+import {
+  extractStyledHtmlFromDocumentXml,
+  extractTextFromDocumentXml,
+  readItineraryFile,
+} from '../src/docx.js';
 import { extractFromIdCard, verifyIdCard } from '../src/idcard.js';
-import { buildCookieHeaderForHost, parseCookieHeader } from '../src/login-browser.js';
+import {
+  buildCookieHeaderForHost,
+  filterMctCdpCookies,
+  parseCookieHeader,
+  resolveSharedBrowserDir,
+  toCdpCookieParams,
+} from '../src/login-browser.js';
 import { sanitizeItineraryToHtml } from '../src/sanitize.js';
 import { jqueryParam } from '../src/serializer.js';
 import { ContractService } from '../src/service.js';
@@ -217,7 +228,7 @@ test('ContractService end-to-end prepare -> submit sends exact form-urlencoded P
   const subOut = await service.submit({ confirmToken: tokenMatch[0], mode: 'preview' });
   assert.ok(subOut.includes('EC202612160001'));
   assert.ok(subOut.includes('/travel/electronicContract/create/predetail?ecNumber=EC202612160001'));
-  assert.ok(subOut.includes('已自动注入 Cookie 免登打开预览/发签页'));
+  assert.ok(subOut.includes('已在 DSH 共享浏览器免登打开预览/发签页'));
   assert.ok(previewOpenedWith);
   assert.equal(previewOpenedWith.cookieHeader, 'SESSION=mock_cookie_123');
   assert.ok(previewOpenedWith.url.includes('ecNumber=EC202612160001'));
@@ -284,6 +295,7 @@ test('buildCookieHeaderForHost filters cookies by domain and autoLoginOnExpire s
     {
       baseDir: tmpDir,
       fetchImpl: mockFetch,
+      cookieSyncer: async () => ({ synced: false }),
       loginLauncher: async ({ client }) => {
         loginTriggered++;
         client.saveCookie('econtract=fresh_cookie');
@@ -347,7 +359,7 @@ test('assertPayloadComplete blocks incomplete payload before HTTP submission', (
   );
 });
 
-test('parseCookieHeader converts cookie string to CDP Storage.setCookies format', () => {
+test('parseCookieHeader and toCdpCookieParams preserve host-only vs domain cookies and shared browser sync', async () => {
   const cookies = parseCookieHeader(
     'acw_tc=abc123; econtract=s%3Atoken.sig; _yfxkpy=123',
     'https://econtract.mr.mct.gov.cn',
@@ -355,30 +367,148 @@ test('parseCookieHeader converts cookie string to CDP Storage.setCookies format'
   assert.equal(cookies.length, 3);
   const ec = cookies.find((c) => c.name === 'econtract');
   assert.equal(ec.value, 's%3Atoken.sig');
-  assert.equal(ec.domain, 'econtract.mr.mct.gov.cn');
-  assert.equal(ec.secure, true);
+  // host-only Cookie 必须省略 domain 仅传 url，避免 Chromium 创建 .econtract 重复冲突
+  assert.equal('domain' in ec, false);
+  assert.equal(ec.url, 'https://econtract.mr.mct.gov.cn');
+  assert.equal(ec.secure, false);
   assert.equal(ec.httpOnly, true);
-});
 
-test('extractTextFromDocumentXml preserves Word itinerary paragraphs verbatim without summarizing', () => {
-  const sampleXml = `
-    <w:document><w:body>
-      <w:p><w:r><w:t>第一天：营口出发，乘飞机前往昆明（含晚餐）</w:t></w:r></w:p>
-      <w:p><w:r><w:t>第二天：游览石林风景区&amp;滇池大坝</w:t></w:r><w:r><w:br/><w:t>住宿：昆明四星级酒店</w:t></w:r></w:p>
-    </w:body></w:document>
-  `;
-  const text = extractTextFromDocumentXml(sampleXml);
+  const mctFiltered = filterMctCdpCookies([
+    { name: 'econtract', value: 'v1', domain: 'econtract.mr.mct.gov.cn', path: '/', secure: false, httpOnly: true },
+    { name: 'lxs_sid', value: 'v2', domain: 'lxs.mr.mct.gov.cn', path: '/', secure: true, httpOnly: true },
+    { name: 'shared', value: 'v3', domain: '.mr.mct.gov.cn', path: '/', secure: true, httpOnly: false },
+    { name: 'other', value: 'x', domain: 'example.com', path: '/' },
+  ]);
+  assert.equal(mctFiltered.length, 3);
+  const params = toCdpCookieParams(mctFiltered, '');
+  assert.equal(params[0].url, 'https://econtract.mr.mct.gov.cn/');
+  assert.equal('domain' in params[0], false);
+  assert.equal(params[1].url, 'https://lxs.mr.mct.gov.cn/');
+  assert.equal(params[2].domain, '.mr.mct.gov.cn');
+
   assert.equal(
-    text,
-    '第一天：营口出发，乘飞机前往昆明（含晚餐）\n第二天：游览石林风景区&滇池大坝\n住宿：昆明四星级酒店',
+    mergeCookieHeaderWithSetCookies('acw_tc=1; econtract=old', ['econtract=newval; Path=/; HttpOnly']),
+    'acw_tc=1; econtract=newval',
+  );
+  assert.equal(
+    resolveSharedBrowserDir('~/.dsh/shared-browser'),
+    path.join(os.homedir(), '.dsh', 'shared-browser'),
   );
 
-  // Also test reading a real .txt itinerary file via readItineraryFile
+  // 验证 withAutoLogin 优先静默从共享浏览器同步 Cookie，无需弹出登录窗
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-travel-sync-'));
+  const sessionPath = path.join(tmpDir, 'session.json');
+  fs.writeFileSync(sessionPath, JSON.stringify({ cookie: 'econtract=stale' }), 'utf8');
+  let detailCalls = 0;
+  let loginPopupCalled = 0;
+  const service = new ContractService(
+    { sessionFile: sessionPath, autoLoginOnExpire: true },
+    {
+      baseDir: tmpDir,
+      fetchImpl: async (url) => {
+        if (url.endsWith('/econtract/contract/detail')) {
+          detailCalls++;
+          if (detailCalls === 1) {
+            return new Response(JSON.stringify({ errorCode: 4000 }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify({
+              errorCode: 0,
+              data: {
+                companyName: '共享同步旅行社',
+                companyAddress: '测试路1号',
+                companyLicense: 'L-003',
+                companyHandlerName: '经办人C',
+                companyHandlerMobile: '13800000000',
+                companyBusinesstype: '国内旅游业务',
+                signatory: { signingPlace: '测试路1号' },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+      cookieSyncer: async ({ client }) => {
+        client.saveCookie('econtract=synced_from_shared_browser');
+        return { synced: true };
+      },
+      loginLauncher: async () => {
+        loginPopupCalled++;
+        throw new Error('Should not trigger login popup when silent sync succeeds');
+      },
+    },
+  );
+  const out = await service.prepare({
+    lineName: '大连2日游',
+    exitDate: '2026-12-16',
+    days: 2,
+    adultCost: 500,
+    tourists: `张伟,${ID_MALE},13800138000`,
+    itinerary: '第一天星海广场',
+  });
+  assert.equal(loginPopupCalled, 0);
+  assert.equal(detailCalls, 2);
+  assert.ok(out.includes('合同要素核对通过'));
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('extractStyledHtmlFromDocumentXml preserves Word text styles and merged tables as clean HTML', () => {
+  const sampleXml = `
+    <w:document><w:body>
+      <w:p>
+        <w:pPr><w:jc w:val="center"/></w:pPr>
+        <w:r>
+          <w:rPr><w:b/><w:color w:val="C00000"/><w:sz w:val="32"/></w:rPr>
+          <w:t>云南纯玩6日游行程单</w:t>
+        </w:r>
+      </w:p>
+      <w:tbl>
+        <w:tr>
+          <w:tc>
+            <w:tcPr><w:gridSpan w:val="2"/><w:shd w:fill="D9E2F3"/></w:tcPr>
+            <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>行程安排总览</w:t></w:r></w:p>
+          </w:tc>
+        </w:tr>
+        <w:tr>
+          <w:tc>
+            <w:tcPr><w:vMerge w:val="restart"/><w:vAlign w:val="center"/></w:tcPr>
+            <w:p><w:r><w:t>第一天</w:t></w:r></w:p>
+          </w:tc>
+          <w:tc>
+            <w:p><w:r><w:rPr><w:u w:val="single"/><w:highlight w:val="yellow"/></w:rPr><w:t>营口出发乘机赴昆明</w:t></w:r></w:p>
+          </w:tc>
+        </w:tr>
+        <w:tr>
+          <w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>
+          <w:tc>
+            <w:p><w:r><w:t>含晚餐 &amp; 入住四星酒店</w:t></w:r><w:r><w:br/><w:t>次日早8点集合</w:t></w:r></w:p>
+          </w:tc>
+        </w:tr>
+      </w:tbl>
+    </w:body></w:document>
+  `;
+
+  const html = sanitizeItineraryToHtml(extractStyledHtmlFromDocumentXml(sampleXml));
+  assert.ok(html.includes('text-align:center'));
+  assert.ok(html.includes('<strong><span style="color:#c00000;font-size:16pt">云南纯玩6日游行程单</span></strong>'));
+  assert.ok(html.includes('<table style="border-collapse:collapse;width:100%'));
+  assert.ok(html.includes('colspan="2"'));
+  assert.ok(html.includes('background-color:#d9e2f3'));
+  assert.ok(html.includes('rowspan="2"'));
+  assert.ok(html.includes('vertical-align:middle'));
+  assert.ok(html.includes('<u><span style="background-color:#ffff00">营口出发乘机赴昆明</span></u>'));
+  assert.ok(html.includes('含晚餐 &amp; 入住四星酒店<br>次日早8点集合'));
+
+  const plain = extractTextFromDocumentXml(sampleXml);
+  assert.ok(plain.includes('云南纯玩6日游行程单'));
+  assert.ok(plain.includes('第一天'));
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-itin-file-'));
   const txtPath = path.join(tmpDir, '行程单.txt');
   fs.writeFileSync(txtPath, 'D1 昆明接机\nD2 石林一日游', 'utf8');
   const readRes = readItineraryFile(txtPath);
   assert.equal(readRes.fileName, '行程单.txt');
-  assert.equal(readRes.text, 'D1 昆明接机\nD2 石林一日游');
+  assert.equal(readRes.html, 'D1 昆明接机\nD2 石林一日游');
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

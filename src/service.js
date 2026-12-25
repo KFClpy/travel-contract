@@ -4,7 +4,12 @@ import path from 'node:path';
 import { EContractClient, SessionExpiredError } from './client.js';
 import { DEFAULT_CONFIG } from './constants.js';
 import { readItineraryFile } from './docx.js';
-import { launchInteractiveLogin, openPreviewWithCookie } from './login-browser.js';
+import {
+  launchInteractiveLogin,
+  openPreviewWithCookie,
+  resolveSharedBrowserDir,
+  syncCookieFromRunningBrowser,
+} from './login-browser.js';
 import { sanitizeItineraryToHtml } from './sanitize.js';
 import {
   assertPayloadComplete,
@@ -28,16 +33,19 @@ export class ContractService {
     this.config = merged;
     this.sessionFile = path.resolve(this.baseDir, merged.sessionFile);
     this.auditFile = path.resolve(this.baseDir, merged.auditFile);
-    this.profileDir = path.resolve(
+    this.profileDir = resolveSharedBrowserDir(
+      merged.sharedBrowserDir || merged.browserProfileDir || '~/.dsh/shared-browser',
       this.baseDir,
-      merged.browserProfileDir || './data/browser-profile',
     );
-    this.cdpStateFile = path.resolve(
-      this.baseDir,
-      merged.previewCdpFile || './data/preview-cdp.json',
-    );
+    this.cdpStateFile = merged.sharedBrowserCdpFile
+      ? resolveSharedBrowserDir(merged.sharedBrowserCdpFile, this.baseDir)
+      : merged.previewCdpFile
+        ? resolveSharedBrowserDir(merged.previewCdpFile, this.baseDir)
+        : path.join(this.profileDir, 'cdp.json');
+    this.sharedBrowserPort = Number(merged.sharedBrowserPort) || 9229;
     this.autoLoginOnExpire = merged.autoLoginOnExpire !== false;
     this.autoOpenPreview = merged.autoOpenPreview !== false;
+    this.cookieSyncer = options.cookieSyncer || syncCookieFromRunningBrowser;
     this.loginLauncher = options.loginLauncher || launchInteractiveLogin;
     this.previewOpener = options.previewOpener || openPreviewWithCookie;
     this.client =
@@ -54,14 +62,18 @@ export class ContractService {
     const res = await this.loginLauncher({
       client: this.client,
       profileDir: this.profileDir,
+      cdpStateFile: this.cdpStateFile,
+      preferredPort: this.sharedBrowserPort,
       browserPath: this.config.browserPath || '',
       timeoutSec,
     });
     return [
-      '✅ 浏览器登录成功，已自动捕获并保存电子合同 Cookie！',
+      res.reusedSession
+        ? '✅ 已直接复用 DSH 共享浏览器中的有效登录态，无需重新登录！'
+        : '✅ DSH 共享浏览器登录成功，已自动捕获并共享全站 Cookie！',
       `- 旅行社：${res.companyName || '(已自动识别)'}`,
       `- 经办人：${res.handlerName || '(已自动识别)'}`,
-      '- 后续签约将直接走纯 HTTP 请求，无需再打开浏览器。',
+      '- 后续签约走纯 HTTP，预览页直接在同一个 DSH 共享浏览器打开，无需重复登录。',
     ].join('\n');
   }
 
@@ -70,12 +82,23 @@ export class ContractService {
       return await fn();
     } catch (err) {
       if (err instanceof SessionExpiredError && this.autoLoginOnExpire) {
-        await this.loginLauncher({
+        // 先尝试从运行中的 DSH 共享浏览器静默同步最新 Cookie（0 弹窗）
+        const synced = await this.cookieSyncer({
           client: this.client,
-          profileDir: this.profileDir,
-          browserPath: this.config.browserPath || '',
-          timeoutSec: this.config.loginTimeoutSec || 180,
-        });
+          cdpStateFile: this.cdpStateFile,
+          preferredPort: this.sharedBrowserPort,
+        }).catch(() => ({ synced: false }));
+
+        if (!synced?.synced) {
+          await this.loginLauncher({
+            client: this.client,
+            profileDir: this.profileDir,
+            cdpStateFile: this.cdpStateFile,
+            preferredPort: this.sharedBrowserPort,
+            browserPath: this.config.browserPath || '',
+            timeoutSec: this.config.loginTimeoutSec || 180,
+          });
+        }
         return await fn();
       }
       throw err;
@@ -101,13 +124,13 @@ export class ContractService {
   }
 
   async resolveItinerary(normalized, rawInput = {}) {
-    // 1) 优先直接原样读取 Word(.docx) / 文本行程文件（0 LLM 复述 Token，100% 保留原文）
+    // 1) 优先直接原样读取 Word(.docx) / 文本行程文件（保留完整文字与表格样式，0 LLM 复述 Token）
     const itineraryFile = String(rawInput.itineraryFile || '').trim();
     if (itineraryFile) {
-      const { text, fileName } = readItineraryFile(itineraryFile);
-      const html = sanitizeItineraryToHtml(text);
+      const { html: rawContent, fileName } = readItineraryFile(itineraryFile);
+      const html = sanitizeItineraryToHtml(rawContent);
       return {
-        source: `行程文件原文(${fileName})`,
+        source: `行程文件带样式原文(${fileName})`,
         productId: normalized.productId || '',
         itineraryType: 1,
         dayList: [
@@ -269,12 +292,15 @@ export class ContractService {
         const opened = await this.previewOpener({
           url: previewUrl,
           cookieHeader: this.client.loadCookie(),
+          cdpCookies: this.client.loadCdpCookies(),
           profileDir: this.profileDir,
           cdpStateFile: this.cdpStateFile,
+          preferredPort: this.sharedBrowserPort,
           browserPath: this.config.browserPath || '',
         });
         if (opened?.opened) {
-          openNote = '- 预览窗口：✅ 已自动注入 Cookie 免登打开预览/发签页';
+          openNote =
+            '- 预览窗口：✅ 已在 DSH 共享浏览器免登打开预览/发签页（请直接在该窗口发签，勿在普通浏览器重复登录同账号以免互踢）';
         }
       } catch (err) {
         openNote = `- 预览窗口自动打开失败（${err?.message || '未知错误'}），可手动访问链接`;

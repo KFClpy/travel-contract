@@ -3,14 +3,16 @@
       name: dsh-travel-contract
       config:
         baseUrl: https://econtract.mr.mct.gov.cn
-        # 本地 Cookie 会话文件路径（均为相对插件根目录路径，跨机器直接可用）
+        # 本地 Cookie 会话文件路径（均为相对路径或 ~ 路径，跨机器直接可用）
         sessionFile: ./data/session.json
         auditFile: ./data/audit.jsonl
-        browserProfileDir: ./data/browser-profile
-        previewCdpFile: ./data/preview-cdp.json
-        # Cookie 过期或缺失时，自动弹出 Edge/Chrome 登录框，登录完自动捕获 Cookie 并无缝继续
+        # DSH 全局共享浏览器目录与常驻 CDP 状态（登录、预览及其他 DSH 插件共用同一份 Cookie）
+        sharedBrowserDir: ~/.dsh/shared-browser
+        sharedBrowserCdpFile: ~/.dsh/shared-browser/cdp.json
+        sharedBrowserPort: 9229
+        # Cookie 过期或缺失时，先静默从 DSH 共享浏览器同步；确实掉线才在共享浏览器打开登录标签
         autoLoginOnExpire: true
-        # 提交预览合同后，自动注入当前 Cookie 免登弹出预览/发签页（无需二次登录）
+        # 提交预览合同后，直接在同一个 DSH 共享浏览器免登打开预览/发签页
         autoOpenPreview: true
         loginTimeoutSec: 180
         # 可选：自定义浏览器路径，留空自动检测本机 Edge / Chrome

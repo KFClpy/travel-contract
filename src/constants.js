@@ -90,6 +90,9 @@ export const DEFAULT_CONFIG = {
   baseUrl: 'https://econtract.mr.mct.gov.cn',
   sessionFile: './data/session.json',
   auditFile: './data/audit.jsonl',
+  sharedBrowserDir: '~/.dsh/shared-browser',
+  sharedBrowserCdpFile: '~/.dsh/shared-browser/cdp.json',
+  sharedBrowserPort: 9229,
   defaults: {
     contractType: 'domestic',
     groupNumberPrefix: 'YKHY',

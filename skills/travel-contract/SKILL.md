@@ -22,9 +22,9 @@ description: 在全国旅游监管服务平台（lxs.mr.mct.gov.cn / econtract.m
 | `totalCost` / `payWay` / `groupNumber` / `additionContent` | 选填 | 仅当用户明确要求覆盖默认值时才传 |
 
 ### 行程信息铁律（重要！）
-- **严禁二次提取 / 摘要 / 改写行程**：旅游电子合同行程单具有法律效力，禁止把 Word 行程压缩成“第一天xxx、第二天xxx”。
-- **用户发了 `.docx` Word 文件** → 直接把文件路径传给 `itineraryFile`，插件原生解析 Word 全文原样填入（省掉数千输出 Token，且不丢一字）。
-- **用户直接粘贴了 Word 行程内容** → 原封不动整段复制传给 `itinerary`，不要二次加工（插件会自动做防 WAF 405 的安全清洗）。
+- **严禁二次提取 / 摘要 / 改写，且必须保留 Word 原有文字与表格样式**：旅游电子合同行程单具有法律效力，禁止把 Word 行程压缩成纯文字摘要。
+- **用户发了 `.docx` Word 文件** → **必须直接把本地文件路径传给 `itineraryFile`**（不要自己转成纯文本塞给 `itinerary`！）。插件会原生解析 `.docx`，**100% 保留 Word 里的加粗、字色、字号、底色、对齐方式和完整表格结构（含合并单元格、边框与单元格底色）**，直接生成带样式的网页 HTML 写入合同，同时省掉数千输出 Token。
+- **用户直接粘贴了带样式内容 / HTML** → 原封不动整段复制传给 `itinerary`（保留 `<table>` 和样式标签，插件会自动清洗 `mso-*` 注释防 WAF 405）。
 
 ### 禁止向用户追问的自动项（插件 0 Token 自动填充）
 - 旅行社主体信息（名称/地址/许可证/经办人/电话/签订地）
@@ -54,5 +54,5 @@ description: 在全国旅游监管服务平台（lxs.mr.mct.gov.cn / econtract.m
    - 若提示登录过期：插件默认会自动弹出 Edge/Chrome 登录窗；如未弹出可调用 `travel_contract_login` 让用户扫码登录。
    - 若返回 `✅ 合同要素核对通过` 与 `confirmToken`：**直接把核对摘要简洁展示给用户，请其回复“确认”**（不要长篇改写）。
 3. **二次确认红线**：**严禁未经用户明确确认就自动调用 `travel_contract_submit`**。
-4. **用户确认后**：调用 `travel_contract_submit({ confirmToken, mode })`（用户说“先存草稿”传 `mode: "draft"`，否则默认 `mode: "preview"`，插件会自动注入 Cookie 免登弹出预览/发签窗口）。
-5. **极简回复**：提交成功后只输出合同编号、团号、预览窗口状态与链接。
+4. **用户确认后**：调用 `travel_contract_submit({ confirmToken, mode })`（用户说“先存草稿”传 `mode: "draft"`，否则默认 `mode: "preview"`，插件会直接在同一个 DSH 共享浏览器免登弹出预览/发签页）。
+5. **极简回复**：提交成功后只输出合同编号、团号、预览窗口状态与链接，并简短提醒直接用弹出的 DSH 共享浏览器操作（不要在普通浏览器重复登录同账号，否则平台单点机制会互踢）。
