@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EContractClient, SessionExpiredError } from './client.js';
 import { DEFAULT_CONFIG } from './constants.js';
+import { readItineraryFile } from './docx.js';
 import { launchInteractiveLogin, openPreviewWithCookie } from './login-browser.js';
+import { sanitizeItineraryToHtml } from './sanitize.js';
 import {
   assertPayloadComplete,
   buildContractPayload,
@@ -98,10 +100,30 @@ export class ContractService {
     } catch {}
   }
 
-  async resolveItinerary(normalized) {
+  async resolveItinerary(normalized, rawInput = {}) {
+    // 1) 优先直接原样读取 Word(.docx) / 文本行程文件（0 LLM 复述 Token，100% 保留原文）
+    const itineraryFile = String(rawInput.itineraryFile || '').trim();
+    if (itineraryFile) {
+      const { text, fileName } = readItineraryFile(itineraryFile);
+      const html = sanitizeItineraryToHtml(text);
+      return {
+        source: `行程文件原文(${fileName})`,
+        productId: normalized.productId || '',
+        itineraryType: 1,
+        dayList: [
+          {
+            siteList: [{ description: html }],
+          },
+        ],
+        shoppings: [],
+        payments: [],
+      };
+    }
+
+    // 2) 直接原样透传粘贴的行程文本（简易模式）
     if (normalized.itineraryHtml) {
       return {
-        source: '简易行程文本',
+        source: '行程原文（简易录入）',
         productId: normalized.productId || '',
         itineraryType: 1,
         dayList: [
@@ -163,7 +185,7 @@ export class ContractService {
     const { normalized } = check;
     const { detailData, resolvedItinerary } = await this.withAutoLogin(async () => {
       const detail = await this.client.getContractDetail(normalized.contractSpec);
-      const itin = await this.resolveItinerary(normalized);
+      const itin = await this.resolveItinerary(normalized, rawInput);
       return { detailData: detail, resolvedItinerary: itin };
     });
 

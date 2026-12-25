@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { extractTextFromDocumentXml, readItineraryFile } from '../src/docx.js';
 import { extractFromIdCard, verifyIdCard } from '../src/idcard.js';
 import { buildCookieHeaderForHost, parseCookieHeader } from '../src/login-browser.js';
 import { sanitizeItineraryToHtml } from '../src/sanitize.js';
@@ -357,4 +358,27 @@ test('parseCookieHeader converts cookie string to CDP Storage.setCookies format'
   assert.equal(ec.domain, 'econtract.mr.mct.gov.cn');
   assert.equal(ec.secure, true);
   assert.equal(ec.httpOnly, true);
+});
+
+test('extractTextFromDocumentXml preserves Word itinerary paragraphs verbatim without summarizing', () => {
+  const sampleXml = `
+    <w:document><w:body>
+      <w:p><w:r><w:t>第一天：营口出发，乘飞机前往昆明（含晚餐）</w:t></w:r></w:p>
+      <w:p><w:r><w:t>第二天：游览石林风景区&amp;滇池大坝</w:t></w:r><w:r><w:br/><w:t>住宿：昆明四星级酒店</w:t></w:r></w:p>
+    </w:body></w:document>
+  `;
+  const text = extractTextFromDocumentXml(sampleXml);
+  assert.equal(
+    text,
+    '第一天：营口出发，乘飞机前往昆明（含晚餐）\n第二天：游览石林风景区&滇池大坝\n住宿：昆明四星级酒店',
+  );
+
+  // Also test reading a real .txt itinerary file via readItineraryFile
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-itin-file-'));
+  const txtPath = path.join(tmpDir, '行程单.txt');
+  fs.writeFileSync(txtPath, 'D1 昆明接机\nD2 石林一日游', 'utf8');
+  const readRes = readItineraryFile(txtPath);
+  assert.equal(readRes.fileName, '行程单.txt');
+  assert.equal(readRes.text, 'D1 昆明接机\nD2 石林一日游');
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

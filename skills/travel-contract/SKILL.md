@@ -1,13 +1,13 @@
 ---
 name: travel-contract
-description: 在全国旅游监管服务平台（lxs.mr.mct.gov.cn / econtract.mr.mct.gov.cn）自动创建与签署旅游电子合同。当用户要求签旅游合同、国内游/出境游/一日游/研学/赴台游/代订委托合同，或粘贴游客名单、行程、价格准备建合同时使用。通过 travel_contract_prepare / travel_contract_submit / travel_contract_login 纯 HTTP 直发完成，禁止打开浏览器手动填表。
+description: 在全国旅游监管服务平台（lxs.mr.mct.gov.cn / econtract.mr.mct.gov.cn）自动创建与签署旅游电子合同。当用户要求签旅游合同、国内游/出境游/一日游/研学/赴台游/代订委托合同，或粘贴游客名单、Word 行程单、价格准备建合同时使用。通过 travel_contract_prepare / travel_contract_submit / travel_contract_login 纯 HTTP 直发完成，禁止打开浏览器手动填表。
 ---
 
 # 旅游电子合同签约 Skill（极简 Token 执行规程）
 
 ## 1. 提取清单（只提取这些，绝不追问默认项）
 
-从用户发来的自然语言、微信聊天记录、表格或行程文本中，仅提取以下字段：
+从用户发来的自然语言、微信聊天记录、Word 文档或表格中，仅提取以下字段：
 
 | 参数 | 必填 | 提取规则 |
 | :--- | :---: | :--- |
@@ -16,9 +16,15 @@ description: 在全国旅游监管服务平台（lxs.mr.mct.gov.cn / econtract.m
 | `entryDate` 或 `days` | 二选一 | 结束日期 `YYYY-MM-DD`，或行程天数正整数（如“6天”→ `days: 6`） |
 | `adultCost` | 必填 | 单价数字（元/人）；若用户只给总价和人数，自动算出单价并同时传 `totalCost` |
 | `tourists` | 必填 | 紧凑多行文本，每行一人：`姓名,身份证号,手机号`（儿童加 `,儿童`；护照等非身份证加 `,护照`） |
-| `itinerary` | 选填 | 行程文本。若用户未提供，**直接留空不传**（插件会自动查平台产品库匹配） |
+| `itineraryFile` | 选填 | **Word（`.docx`）或文本行程文件本地路径**：用户发了行程文件时**优先直接传路径**，插件直接原样读取全文（0 Token 复述） |
+| `itinerary` | 选填 | **行程原文**：用户直接粘贴 Word/文字行程时，**直接将原文完整复制进去，严禁进行二次提取、总结、删减或改写**；若传了 `itineraryFile` 则留空；均未提供时留空（自动匹配平台产品库） |
 | `contractType` | 选填 | 默认 `domestic`（国内游）；按需传 `outbound`/`one_day`/`taiwan`/`study`/`entrust` |
 | `totalCost` / `payWay` / `groupNumber` / `additionContent` | 选填 | 仅当用户明确要求覆盖默认值时才传 |
+
+### 行程信息铁律（重要！）
+- **严禁二次提取 / 摘要 / 改写行程**：旅游电子合同行程单具有法律效力，禁止把 Word 行程压缩成“第一天xxx、第二天xxx”。
+- **用户发了 `.docx` Word 文件** → 直接把文件路径传给 `itineraryFile`，插件原生解析 Word 全文原样填入（省掉数千输出 Token，且不丢一字）。
+- **用户直接粘贴了 Word 行程内容** → 原封不动整段复制传给 `itinerary`，不要二次加工（插件会自动做防 WAF 405 的安全清洗）。
 
 ### 禁止向用户追问的自动项（插件 0 Token 自动填充）
 - 旅行社主体信息（名称/地址/许可证/经办人/电话/签订地）

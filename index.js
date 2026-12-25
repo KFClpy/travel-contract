@@ -50,9 +50,15 @@ export function apply(ctx, config = {}) {
           description:
             '游客名单，每行一位：`姓名,身份证号,手机号`（儿童加 `,儿童`）。第1位为游客代表；单人写1行；多人自动为同行成人勾选签署，每人须独立手机号。',
         },
+        itineraryFile: {
+          type: 'string',
+          description:
+            'Word(.docx)或文本行程文件的本地路径；用户上传/提供行程文件时直接传此路径，插件 0 Token 原样读取全文，无需模型复述或二次提取',
+        },
         itinerary: {
           type: 'string',
-          description: '简易行程文本（不填则自动按 lineName 匹配平台产品库）',
+          description:
+            '行程原文（用户直接粘贴 Word/文字行程时原封不动复制进来，严禁二次提炼、删减或改写；若传了 itineraryFile 则无需传此项；均不传则自动匹配平台产品库）',
         },
         contractType: {
           type: 'string',
