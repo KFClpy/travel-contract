@@ -1,0 +1,37 @@
+- insert:
+    - id: travel-contract
+      name: dsh-travel-contract
+      config:
+        baseUrl: https://econtract.mr.mct.gov.cn
+        # 本地 Cookie 会话文件路径（均为相对插件根目录路径，跨机器直接可用）
+        sessionFile: ./data/session.json
+        auditFile: ./data/audit.jsonl
+        browserProfileDir: ./data/browser-profile
+        previewCdpFile: ./data/preview-cdp.json
+        # Cookie 过期或缺失时，自动弹出 Edge/Chrome 登录框，登录完自动捕获 Cookie 并无缝继续
+        autoLoginOnExpire: true
+        # 提交预览合同后，自动注入当前 Cookie 免登弹出预览/发签页（无需二次登录）
+        autoOpenPreview: true
+        loginTimeoutSec: 180
+        # 可选：自定义浏览器路径，留空自动检测本机 Edge / Chrome
+        browserPath: ""
+        # 业务固定默认值（0 Token 自动补全）
+        defaults:
+          contractType: domestic
+          groupNumberPrefix: YKHY
+          exitTime: "5"
+          entryTime: "19"
+          payWay: "1"
+          insuranceType: "1"
+          insuranceProductName: 平安江泰
+          leastNum: "10"
+          commissionAgree: "1"
+          delayAgree: "1"
+          changeLineAgree: "1"
+          terminateContractAgree: "1"
+          groupAgree: "1"
+          disputeDealWay: "1"
+          accordingContract: "1"
+          authType: "0"
+          needProduct: 0
+          maxAutoTotalCost: 500000

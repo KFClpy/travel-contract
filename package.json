@@ -1,0 +1,32 @@
+{
+  "name": "dsh-travel-contract",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness (DSH) plugin for direct HTTP contract creation on lxs.mr.mct.gov.cn / econtract.mr.mct.gov.cn with minimal token usage",
+  "type": "module",
+  "main": "./index.js",
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "src/",
+    "scripts/",
+    "skills/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/plugin.test.mjs",
+    "login": "node scripts/login.mjs",
+    "set-cookie": "node scripts/set-cookie.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
